@@ -48,6 +48,7 @@ def _dedupe_preserve_order(items: list[str]) -> list[str]:
 def _resolve_pmid_via_openalex(pmid: str, session: requests.Session) -> str | None:
     """Resolve a PubMed ID to a DOI via OpenAlex."""
     from src.ingestion.openalex_pmid_resolver import resolve_pmid_to_doi
+
     return resolve_pmid_to_doi(pmid, session)
 
 
