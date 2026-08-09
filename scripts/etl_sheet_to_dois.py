@@ -47,21 +47,8 @@ def _dedupe_preserve_order(items: list[str]) -> list[str]:
 
 def _resolve_pmid_via_openalex(pmid: str, session: requests.Session) -> str | None:
     """Resolve a PubMed ID to a DOI via OpenAlex."""
-    try:
-        resp = session.get(
-            f"{OPENALEX_BASE}/works",
-            params={"filter": f"ids.pmid:{pmid}"},
-            headers={"User-Agent": USER_AGENT},
-            timeout=15,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        results = data.get("results", [])
-        if results and results[0].get("doi"):
-            return results[0]["doi"].replace("https://doi.org/", "")
-    except Exception as e:
-        logger.debug(f"OpenAlex PMID lookup failed for {pmid}: {e}")
-    return None
+    from src.ingestion.openalex_pmid_resolver import resolve_pmid_to_doi
+    return resolve_pmid_to_doi(pmid, session)
 
 
 DOI_PATH_RE = re.compile(r"/(?:doi|content)/(?:full|abs|pdf)?/?(10\.\d+/[^\s?#]+)")
