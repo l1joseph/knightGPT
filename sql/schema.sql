@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS qiita_studies (
     pi_email                text,
     pi_affiliation          text,
     study_description       text,
-    study_alias              text,
+    study_alias             text,
     ebi_study_accession     text
 );
 
@@ -62,8 +62,12 @@ COMMENT ON TABLE qiita_studies IS
     'title/abstract/funding/pi_name/pi_email/pi_affiliation/'
     'study_description/study_alias/ebi_study_accession backfilled from a '
     'real Qiita database export by scripts/qiita_stage2_load.py (Stage 2) -- '
-    'not every row has Stage 1 data (studies Stage 2 added that redbiom '
-    'never indexed have NULL sample_count/contexts) or Stage 2 data yet.';
+    'not every row has Stage 1 data (both sample_count and contexts are '
+    'NOT NULL, so studies Stage 2 added that redbiom never indexed have '
+    'sample_count = 0 and contexts = ''[]''::jsonb -- their column '
+    'defaults -- never NULL; check contexts <> ''[]''::jsonb to find rows '
+    'with real Stage 1 coverage) or Stage 2 data yet (check '
+    'metadata_backfilled_at IS NULL for that).';
 
 COMMENT ON COLUMN qiita_studies.sample_count IS
     'Sum of per-context sample counts, NOT a distinct/deduplicated sample '
@@ -72,8 +76,9 @@ COMMENT ON COLUMN qiita_studies.sample_count IS
     'counted once per context, inflating this total -- e.g. study 12949 has '
     'sample_count = 103662 across 6 contexts, versus 17277 for any single '
     'context (6x). See merge_context_results() in '
-    'scripts/qiita_registry_ingest.py. NULL for studies Stage 2 added that '
-    'redbiom never indexed.';
+    'scripts/qiita_registry_ingest.py. 0 -- the column''s NOT NULL default, '
+    'never NULL -- for studies Stage 2 added that redbiom never indexed '
+    '(contexts stays its ''[]''::jsonb default too for those rows).';
 
 COMMENT ON COLUMN qiita_studies.study_id IS
     'For Stage-1-sourced rows: parsed from the leading numeric prefix of '
@@ -103,7 +108,14 @@ COMMENT ON TABLE qiita_study_publications IS
     'a DOI via OpenAlex when is_doi is false -- NULL if that resolution '
     'failed or has not been attempted. resolved_at is set only when a PMID '
     'resolution was actually attempted (success or failure), so it stays '
-    'NULL for rows that started out as DOIs.';
+    'NULL for rows that started out as DOIs. Roughly 42% of the source '
+    'publications export''s rows are dropped at load time (never inserted '
+    'here at all, not even with a NULL doi) because they reference a '
+    'study_id not present in qiita_studies: the metadata export that '
+    'seeds qiita_studies was scoped to public studies only, while the '
+    'publications export was not. See scripts/qiita_stage2_load.py''s '
+    '_load_publications for the ForeignKeyViolationError handling that '
+    'skips (and logs) these rows.';
 
 CREATE TABLE IF NOT EXISTS paper_study_links (
     paper_doi  text NOT NULL REFERENCES papers(doi),
