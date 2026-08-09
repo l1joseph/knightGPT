@@ -28,18 +28,42 @@ CREATE TABLE IF NOT EXISTS qiita_studies (
     contexts                jsonb NOT NULL DEFAULT '[]'::jsonb,
     title                   text,
     abstract                text,
-    principal_investigator  text,
     funding                 text,
     metadata                jsonb NOT NULL DEFAULT '{}'::jsonb,
     ingested_at             timestamptz NOT NULL DEFAULT now(),
-    metadata_backfilled_at  timestamptz
+    metadata_backfilled_at  timestamptz,
+    pi_name                 text,
+    pi_email                text,
+    pi_affiliation          text,
+    study_description       text,
+    study_alias              text,
+    ebi_study_accession     text
 );
 
+-- Migration for an already-existing qiita_studies table (the CREATE TABLE IF
+-- NOT EXISTS above is a no-op against it, since the table already exists on
+-- NRP Postgres from Stage 1): drop the single free-form PI column in favor
+-- of the three-column representation Stage 2's actual source data provides,
+-- and add the remaining Stage 2 columns. Idempotent -- safe to re-run, and a
+-- no-op against a fresh database that already has the final shape from the
+-- CREATE TABLE above (ADD COLUMN IF NOT EXISTS / DROP COLUMN IF EXISTS are
+-- both no-ops when the column is already in the desired state).
+ALTER TABLE qiita_studies DROP COLUMN IF EXISTS principal_investigator;
+ALTER TABLE qiita_studies ADD COLUMN IF NOT EXISTS pi_name text;
+ALTER TABLE qiita_studies ADD COLUMN IF NOT EXISTS pi_email text;
+ALTER TABLE qiita_studies ADD COLUMN IF NOT EXISTS pi_affiliation text;
+ALTER TABLE qiita_studies ADD COLUMN IF NOT EXISTS study_description text;
+ALTER TABLE qiita_studies ADD COLUMN IF NOT EXISTS study_alias text;
+ALTER TABLE qiita_studies ADD COLUMN IF NOT EXISTS ebi_study_accession text;
+
 COMMENT ON TABLE qiita_studies IS
-    'Stage 1 registry of Qiita studies, seeded from redbiom''s public index by '
-    'scripts/qiita_registry_ingest.py. title/abstract/principal_investigator/'
-    'funding/metadata are left NULL by Stage 1 -- a separate, future Stage 2 '
-    'backfills them via direct Postgres access to Qiita''s own database.';
+    'Qiita study registry. study_id/sample_count/contexts seeded from '
+    'redbiom''s public index by scripts/qiita_registry_ingest.py (Stage 1). '
+    'title/abstract/funding/pi_name/pi_email/pi_affiliation/'
+    'study_description/study_alias/ebi_study_accession backfilled from a '
+    'real Qiita database export by scripts/qiita_stage2_load.py (Stage 2) -- '
+    'not every row has Stage 1 data (studies Stage 2 added that redbiom '
+    'never indexed have NULL sample_count/contexts) or Stage 2 data yet.';
 
 COMMENT ON COLUMN qiita_studies.sample_count IS
     'Sum of per-context sample counts, NOT a distinct/deduplicated sample '
@@ -48,15 +72,52 @@ COMMENT ON COLUMN qiita_studies.sample_count IS
     'counted once per context, inflating this total -- e.g. study 12949 has '
     'sample_count = 103662 across 6 contexts, versus 17277 for any single '
     'context (6x). See merge_context_results() in '
-    'scripts/qiita_registry_ingest.py.';
+    'scripts/qiita_registry_ingest.py. NULL for studies Stage 2 added that '
+    'redbiom never indexed.';
 
 COMMENT ON COLUMN qiita_studies.study_id IS
-    'Parsed from the leading numeric prefix of each redbiom sample ID '
-    '(format <study_id>.<sample_name>), NOT queried from redbiom''s official '
-    'qiita_study_id metadata field -- a deliberate Stage 1 simplification for '
-    'performance, with a small chance of mismatch for "ambiguous" sample IDs. '
-    'See the "KNOWN SIMPLIFICATION" block in '
-    'scripts/qiita_registry_ingest.py for full detail.';
+    'For Stage-1-sourced rows: parsed from the leading numeric prefix of '
+    'each redbiom sample ID (format <study_id>.<sample_name>), NOT queried '
+    'from redbiom''s official qiita_study_id metadata field -- a deliberate '
+    'Stage 1 simplification for performance, with a small chance of '
+    'mismatch for "ambiguous" sample IDs. See the "KNOWN SIMPLIFICATION" '
+    'block in scripts/qiita_registry_ingest.py. For Stage-2-only rows: the '
+    'real study_id from Qiita''s own database.';
+
+CREATE TABLE IF NOT EXISTS qiita_study_publications (
+    study_id     bigint NOT NULL REFERENCES qiita_studies(study_id),
+    publication  text NOT NULL,
+    is_doi       boolean NOT NULL,
+    doi          text,
+    resolved_at  timestamptz,
+    PRIMARY KEY (study_id, publication)
+);
+
+COMMENT ON TABLE qiita_study_publications IS
+    'Qiita''s own native study<->publication linkage (from the real '
+    'qiita.study_publication/qiita.publication tables), loaded by '
+    'scripts/qiita_stage2_load.py. publication is the raw DOI or PMID '
+    'string as Qiita stores it; is_doi distinguishes which. doi is the '
+    'normalized, comparable-to-papers.doi value: a direct copy of '
+    'publication when is_doi is true, or the result of resolving a PMID to '
+    'a DOI via OpenAlex when is_doi is false -- NULL if that resolution '
+    'failed or has not been attempted. resolved_at is set only when a PMID '
+    'resolution was actually attempted (success or failure), so it stays '
+    'NULL for rows that started out as DOIs.';
+
+CREATE TABLE IF NOT EXISTS paper_study_links (
+    paper_doi  text NOT NULL REFERENCES papers(doi),
+    study_id   bigint NOT NULL REFERENCES qiita_studies(study_id),
+    linked_at  timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (paper_doi, study_id)
+);
+
+COMMENT ON TABLE paper_study_links IS
+    'Confirmed paper<->study links: rows where qiita_study_publications.doi '
+    'has a real match in papers.doi. Populated by '
+    'scripts/qiita_stage2_load.py via a JOIN, not derived at query time, so '
+    'later consumers (e.g. the eventual MCP server) do not need to '
+    're-derive it.';
 
 -- pgGraph registration: chunks as nodes, chunk_edges as an edge-table relationship.
 -- Idempotency is not assumed from pgGraph itself; each registration is wrapped
