@@ -107,3 +107,62 @@ def test_parse_publications_csv_skips_malformed_study_id():
 
     assert len(rows) == 1
     assert rows[0]["study_id"] == 94
+
+
+@pytest.mark.unit
+def test_normalize_doi_bare_doi_passthrough():
+    from scripts.qiita_stage2_load import _normalize_doi
+
+    assert _normalize_doi("10.1038/nature07540") == "10.1038/nature07540"
+
+
+@pytest.mark.unit
+def test_normalize_doi_strips_https_doi_org_prefix():
+    from scripts.qiita_stage2_load import _normalize_doi
+
+    assert (
+        _normalize_doi("https://doi.org/10.3389/fphys.2020.524833")
+        == "10.3389/fphys.2020.524833"
+    )
+
+
+@pytest.mark.unit
+def test_normalize_doi_strips_doi_colon_prefix():
+    from scripts.qiita_stage2_load import _normalize_doi
+
+    assert _normalize_doi("doi:10.1016/j.soilbio.2010.08.011") == "10.1016/j.soilbio.2010.08.011"
+
+
+@pytest.mark.unit
+def test_normalize_doi_lowercases_uppercase_prefix_and_doi():
+    from scripts.qiita_stage2_load import _normalize_doi
+
+    assert _normalize_doi("DOI:10.1128/mSystems.00750-21") == "10.1128/msystems.00750-21"
+
+
+@pytest.mark.unit
+def test_normalize_doi_strips_schemeless_doi_org_prefix():
+    from scripts.qiita_stage2_load import _normalize_doi
+
+    assert _normalize_doi("doi.org/10.1371/journal.pone.0239681") == "10.1371/journal.pone.0239681"
+
+
+@pytest.mark.unit
+def test_looks_like_doi_true_for_real_doi():
+    from scripts.qiita_stage2_load import _looks_like_doi
+
+    assert _looks_like_doi("10.1038/nature07540") is True
+
+
+@pytest.mark.unit
+def test_looks_like_doi_false_for_bare_pmid_digits():
+    from scripts.qiita_stage2_load import _looks_like_doi
+
+    assert _looks_like_doi("21085198") is False
+
+
+@pytest.mark.unit
+def test_looks_like_doi_false_for_missing_registrant_prefix():
+    from scripts.qiita_stage2_load import _looks_like_doi
+
+    assert _looks_like_doi("1021/pr4001702. epub 2013 may 23") is False

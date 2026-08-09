@@ -13,6 +13,7 @@ rather than a Kubernetes Job.
 import argparse
 import asyncio
 import csv
+import re
 import sys
 from pathlib import Path
 
@@ -28,6 +29,61 @@ logger = get_logger(__name__)
 
 DEFAULT_METADATA_CSV = Path("/cosmos/vast/scratch/l1joseph/knightgpt/data/qiita_stage2/qiita_study_metadata.csv")
 DEFAULT_PUBLICATIONS_CSV = Path("/cosmos/vast/scratch/l1joseph/knightgpt/data/qiita_stage2/qiita_study_publications.csv")
+
+# Matches a leading https://doi.org/, http://doi.org/, dx.doi.org/, bare
+# (schemeless) doi.org/, or bare doi:/doi/ prefix (any case) -- the forms
+# real Qiita publication strings show up in even when is_doi=True claims
+# they're "already a bare DOI" (verified against the live table: 20/883
+# real doi values didn't start with "10." before this normalization
+# existed, including a schemeless "doi.org/10.xxx" form not explicitly
+# called out in this fix's original spec but present in the real data).
+_DOI_PREFIX_RE = re.compile(
+    r"^(?:(?:https?://)?(?:dx\.)?doi\.org/|doi[:/])",
+    re.IGNORECASE,
+)
+
+
+def _normalize_doi(raw: str) -> str:
+    """Normalize a raw DOI-ish string to the bare, lowercase form used by
+    papers.doi (e.g. "10.1038/nature07540"). Strips a leading
+    https://doi.org/, http://doi.org/, dx.doi.org/, doi.org/ (schemeless),
+    or doi:/doi/ prefix (case-insensitive), trims whitespace, and
+    lowercases the result. Does not otherwise validate or reshape the DOI
+    -- e.g. a handful of live rows are missing the "10." registrant prefix
+    entirely (raw Qiita data-entry errors, not a URL/prefix form), and
+    those pass through unchanged since there's nothing well-defined to
+    strip."""
+    stripped = raw.strip()
+    stripped = _DOI_PREFIX_RE.sub("", stripped)
+    return stripped.strip().lower()
+
+
+_DOI_SHAPE_RE = re.compile(r"^10\.\d{4,9}/\S+$")
+
+
+def _looks_like_doi(candidate: str) -> bool:
+    """True if candidate has the basic shape of a real DOI
+    (10.<4-9 digit registrant>/<suffix>, no embedded whitespace).
+
+    Qiita's own publications export has is_doi=True rows whose publication
+    is not actually DOI-shaped at all -- confirmed live, e.g. study 928's
+    publication is the bare digit string "21085198" (a PMID) with
+    is_doi=True. Some of these are also the is_doi=True half of a
+    duplicate (study_id, publication) key whose is_doi=False twin holds
+    the real PMID-to-resolve for the literal same key (see
+    _load_publications's module-level docstring note on this). Without
+    this guard, _load_publications would COALESCE that bogus value
+    straight into doi -- for a duplicate-key row, clobbering a real,
+    previously-resolved DOI with garbage the moment OpenAlex resolution
+    for the companion row fails or is skipped (this happened live: an
+    OpenAlex daily-budget exhaustion on 2026-08-08 did exactly this to
+    studies 928/10251/10324 before this guard existed. Recovery was
+    deliberately deferred rather than hand-patched live -- the next real
+    run of this script, once OpenAlex's budget resets, self-heals them via
+    its normal idempotent COALESCE logic now that this guard is in place.
+    See .superpowers/sdd/2026-08-08-qiita-stage2-load/progress.md for the
+    full incident writeup)."""
+    return bool(_DOI_SHAPE_RE.match(candidate))
 
 
 def parse_metadata_csv(path: Path) -> list[dict]:
@@ -125,10 +181,28 @@ async def _load_publications(pool, rows: list[dict]) -> dict:
     resolving each PMID (is_doi=False) row to a DOI via OpenAlex first.
     A failed resolution leaves doi NULL for that row -- non-fatal, logged,
     the run continues. Two separate, fully-parameterized queries (rather
-    than one query with conditionally-injected SQL fragments) so resolved_at
-    is only ever touched for rows where a PMID resolution was genuinely
-    attempted -- it stays NULL/untouched for is_doi=True rows, which never
-    needed resolving in the first place.
+    than one query with conditionally-injected SQL fragments), since the
+    is_doi=True branch never has a resolved_at to set (no PMID resolution
+    happened) while the is_doi=False branch always does.
+
+    The source publications CSV has a small number of duplicate
+    (study_id, publication) keys where Qiita's own export disagrees with
+    itself about is_doi for the literal same publication string -- a data
+    quality quirk in Qiita's own tables, not something this script
+    controls. Both ON CONFLICT clauses below therefore always overwrite
+    is_doi and resolved_at with EXCLUDED's value (so whichever row is
+    processed *last* for a given key wins outright, rather than an
+    inconsistent mix of "first row's is_doi" plus "last row's doi"), and
+    only COALESCE doi with the existing value -- never overwrite a
+    previously-resolved/copied doi with a fresh NULL (e.g. a real DOI row
+    followed by a *failed* PMID resolution on the same key must not erase
+    the good DOI). The is_doi=True branch additionally only ever COALESCEs
+    in a value that passes _looks_like_doi -- some of these duplicate-key
+    pairs have an is_doi=True "publication" that is not actually DOI-shaped
+    (a bare PMID digit string, confirmed live for studies 928/10251/10324),
+    and without this guard that bogus value would otherwise legitimately
+    win the COALESCE and clobber a real, previously-resolved doi the
+    moment the paired is_doi=False row's resolution fails or is skipped.
 
     The metadata CSV was exported scoped to public studies only, while this
     publications CSV was not -- so some rows reference a study_id that was
@@ -145,15 +219,20 @@ async def _load_publications(pool, rows: list[dict]) -> dict:
     async with pool.acquire() as conn:
         for row in rows:
             if row["is_doi"]:
+                normalized = _normalize_doi(row["publication"])
+                doi_value = normalized if _looks_like_doi(normalized) else None
                 try:
                     await conn.execute(
                         """
                         INSERT INTO qiita_study_publications (study_id, publication, is_doi, doi)
                         VALUES ($1, $2, $3, $4)
                         ON CONFLICT (study_id, publication) DO UPDATE SET
-                            doi = EXCLUDED.doi
+                            is_doi = EXCLUDED.is_doi,
+                            doi = COALESCE(EXCLUDED.doi, qiita_study_publications.doi),
+                            resolved_at = EXCLUDED.resolved_at
                         """,
-                        row["study_id"], row["publication"], row["is_doi"], row["publication"],
+                        row["study_id"], row["publication"], row["is_doi"],
+                        doi_value,
                     )
                 except asyncpg.exceptions.ForeignKeyViolationError:
                     orphaned_study_id += 1
@@ -174,8 +253,9 @@ async def _load_publications(pool, rows: list[dict]) -> dict:
                         INSERT INTO qiita_study_publications (study_id, publication, is_doi, doi, resolved_at)
                         VALUES ($1, $2, $3, $4, now())
                         ON CONFLICT (study_id, publication) DO UPDATE SET
-                            doi = EXCLUDED.doi,
-                            resolved_at = now()
+                            is_doi = EXCLUDED.is_doi,
+                            doi = COALESCE(EXCLUDED.doi, qiita_study_publications.doi),
+                            resolved_at = EXCLUDED.resolved_at
                         """,
                         row["study_id"], row["publication"], row["is_doi"], doi,
                     )
@@ -195,14 +275,20 @@ async def _load_publications(pool, rows: list[dict]) -> dict:
 
 async def _populate_paper_study_links(pool) -> int:
     """Populate paper_study_links by joining qiita_study_publications.doi
-    against papers.doi -- the actual confirmed cross-reference."""
+    against papers.doi -- the actual confirmed cross-reference. The join is
+    case-insensitive (lower() on both sides): qiita_study_publications.doi
+    is normalized to lowercase for is_doi=True rows by _normalize_doi, but
+    older rows loaded before that normalization existed (and papers.doi
+    itself, whose own casing convention this script does not control) are
+    not guaranteed lowercase, so an exact-`=` join would silently miss
+    real matches that differ only in case."""
     async with pool.acquire() as conn:
         result = await conn.execute(
             """
             INSERT INTO paper_study_links (paper_doi, study_id)
-            SELECT DISTINCT qsp.doi, qsp.study_id
+            SELECT DISTINCT p.doi, qsp.study_id
             FROM qiita_study_publications qsp
-            JOIN papers p ON p.doi = qsp.doi
+            JOIN papers p ON lower(p.doi) = lower(qsp.doi)
             ON CONFLICT DO NOTHING
             """
         )
