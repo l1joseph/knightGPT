@@ -18,6 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+import asyncpg
 import requests
 
 from src.ingestion.openalex_pmid_resolver import resolve_pmid_to_doi
@@ -127,22 +128,39 @@ async def _load_publications(pool, rows: list[dict]) -> dict:
     than one query with conditionally-injected SQL fragments) so resolved_at
     is only ever touched for rows where a PMID resolution was genuinely
     attempted -- it stays NULL/untouched for is_doi=True rows, which never
-    needed resolving in the first place."""
+    needed resolving in the first place.
+
+    The metadata CSV was exported scoped to public studies only, while this
+    publications CSV was not -- so some rows reference a study_id that was
+    never loaded into qiita_studies by _load_metadata. qiita_study_publications
+    has a NOT NULL FK on study_id, so those rows would otherwise raise
+    asyncpg.exceptions.ForeignKeyViolationError and abort the whole run. Each
+    row's INSERT is its own separate, auto-committed statement (no
+    transaction wraps the loop), so catching per-row and continuing is safe
+    -- no connection-state cleanup needed."""
     session = requests.Session()
     resolved = 0
     failed = 0
+    orphaned_study_id = 0
     async with pool.acquire() as conn:
         for row in rows:
             if row["is_doi"]:
-                await conn.execute(
-                    """
-                    INSERT INTO qiita_study_publications (study_id, publication, is_doi, doi)
-                    VALUES ($1, $2, $3, $4)
-                    ON CONFLICT (study_id, publication) DO UPDATE SET
-                        doi = EXCLUDED.doi
-                    """,
-                    row["study_id"], row["publication"], row["is_doi"], row["publication"],
-                )
+                try:
+                    await conn.execute(
+                        """
+                        INSERT INTO qiita_study_publications (study_id, publication, is_doi, doi)
+                        VALUES ($1, $2, $3, $4)
+                        ON CONFLICT (study_id, publication) DO UPDATE SET
+                            doi = EXCLUDED.doi
+                        """,
+                        row["study_id"], row["publication"], row["is_doi"], row["publication"],
+                    )
+                except asyncpg.exceptions.ForeignKeyViolationError:
+                    orphaned_study_id += 1
+                    logger.warning(
+                        f"Skipping publication for study_id {row['study_id']} -- not present in "
+                        "qiita_studies (likely a non-public study not covered by the metadata export)"
+                    )
             else:
                 doi = resolve_pmid_to_doi(row["publication"], session)
                 if doi:
@@ -150,17 +168,29 @@ async def _load_publications(pool, rows: list[dict]) -> dict:
                 else:
                     failed += 1
                     logger.warning(f"Could not resolve PMID {row['publication']!r} (study {row['study_id']}) to a DOI")
-                await conn.execute(
-                    """
-                    INSERT INTO qiita_study_publications (study_id, publication, is_doi, doi, resolved_at)
-                    VALUES ($1, $2, $3, $4, now())
-                    ON CONFLICT (study_id, publication) DO UPDATE SET
-                        doi = EXCLUDED.doi,
-                        resolved_at = now()
-                    """,
-                    row["study_id"], row["publication"], row["is_doi"], doi,
-                )
-    return {"total": len(rows), "pmids_resolved": resolved, "pmids_failed": failed}
+                try:
+                    await conn.execute(
+                        """
+                        INSERT INTO qiita_study_publications (study_id, publication, is_doi, doi, resolved_at)
+                        VALUES ($1, $2, $3, $4, now())
+                        ON CONFLICT (study_id, publication) DO UPDATE SET
+                            doi = EXCLUDED.doi,
+                            resolved_at = now()
+                        """,
+                        row["study_id"], row["publication"], row["is_doi"], doi,
+                    )
+                except asyncpg.exceptions.ForeignKeyViolationError:
+                    orphaned_study_id += 1
+                    logger.warning(
+                        f"Skipping publication for study_id {row['study_id']} -- not present in "
+                        "qiita_studies (likely a non-public study not covered by the metadata export)"
+                    )
+    return {
+        "total": len(rows),
+        "pmids_resolved": resolved,
+        "pmids_failed": failed,
+        "orphaned_study_id": orphaned_study_id,
+    }
 
 
 async def _populate_paper_study_links(pool) -> int:
@@ -225,7 +255,7 @@ def main():
 
     print("\nQiita Stage 2 Load Summary:")
     print(f"  Studies loaded: {summary['studies_loaded']}")
-    print(f"  Publications: {summary['total']} ({summary['pmids_resolved']} PMIDs resolved, {summary['pmids_failed']} failed)")
+    print(f"  Publications: {summary['total']} ({summary['pmids_resolved']} PMIDs resolved, {summary['pmids_failed']} failed, {summary['orphaned_study_id']} orphaned study_id skipped)")
     print(f"  paper_study_links created: {summary['paper_study_links_created']}")
 
 
