@@ -189,9 +189,10 @@ separate, much slower `redbiom summarize samples --category qiita_study_id`
 call per context) parses each sample ID's `<study_id>.<sample_name>` prefix
 locally to get its `qiita_study_id`, upserting `study_id`, `sample_count`, and
 which contexts each study appeared in. It deliberately leaves
-`title`/`abstract`/`principal_investigator`/`funding`/`metadata` `NULL` — those
-are a separate, future Stage 2 backfill via direct Postgres access to Qiita's
-own database, not attempted here. This is a one-time run, not a CronJob.
+`title`/`abstract`/`funding`/`metadata` `NULL` — those (plus `pi_name`/
+`pi_email`/`pi_affiliation`/`study_description`/`study_alias`/
+`ebi_study_accession`) are a separate Stage 2 backfill, now done — see
+"Qiita Stage 2 metadata load" below. This is a one-time run, not a CronJob.
 
 **Prerequisite:** this Job does not create its own table — `qiita_studies`
 must already exist before applying `qiita-registry-ingest-job.yaml` (create it
@@ -284,6 +285,71 @@ ordinary transient per-context failure). **Re-running this Job
 given the current fast per-context cost, should be safe and cheap to redo
 periodically if desired (though it remains a manually-triggered one-time
 Job, not a CronJob, per the original design).
+
+## Qiita Stage 2 metadata load
+
+`scripts/qiita_stage2_load.py` is Stage 2 of the two-stage Qiita plan: it
+backfills real study metadata and a real paper↔study cross-reference on top
+of the `qiita_studies` rows Stage 1 seeded from redbiom. It is a one-time
+local script (`kubectl port-forward` + `POSTGRES_DSN` env var, mirroring
+`scripts/apply_schema.py`'s connection pattern — see "Required environment
+variables" above), not a Kubernetes Job: the input data doesn't need to be
+fetched live from inside the cluster, and the scale (low thousands of rows,
+a few hundred OpenAlex lookups) doesn't justify one.
+
+**Real, live Qiita database access was never obtained** — Cosmos/Barnacle2
+network and credential access to Qiita's actual Postgres was blocked all
+session. Instead, Dhruv (maintainer of QiitaExplore, a related lab tool that
+already has working DB access to Qiita's real Postgres) ran two read-only
+SQL queries and handed back CSVs as a one-time export, not an ongoing access
+grant. Those two CSVs (`qiita_study_metadata.csv`,
+`qiita_study_publications.csv`) sit on Cosmos scratch at
+`/cosmos/vast/scratch/l1joseph/knightgpt/data/qiita_stage2/` and are what
+this script actually loads — there is no live query to Qiita anywhere in
+this path, only to OpenAlex (for PMID→DOI resolution) and to this project's
+own NRP Postgres.
+
+As part of this load, `qiita_studies.principal_investigator` (a single
+free-form text column, never populated by Stage 1) was dropped and replaced
+by three columns the real export actually provides: `pi_name`, `pi_email`,
+`pi_affiliation`. Two new tables were also added: `qiita_study_publications`
+(Qiita's own native study↔DOI/PMID linkage, one row per `(study_id,
+publication)`) and `paper_study_links` (the *confirmed* cross-reference —
+rows where a `qiita_study_publications.doi` value has a real match in
+`papers.doi`).
+
+**Live result (current, after the 2026-08-08 code-review fixes and
+re-run):** `qiita_studies` = 884 rows, 876 of which have real Stage 2
+metadata (`metadata_backfilled_at IS NOT NULL`); `qiita_study_publications`
+= 887 rows, 883 with a resolved/copied `doi`; `paper_study_links` = 6
+confirmed paper↔study links. Row counts are lower than the source CSVs'
+raw row counts because a large share of `qiita_study_publications` rows are
+dropped at load time (not inserted at all, not even with a NULL `doi`):
+the metadata export that seeds `qiita_studies` was scoped to public studies
+only, while the publications export was not, so a `study_id` referenced by
+a publication row is sometimes never present in `qiita_studies` and the
+table's `NOT NULL` FK on `study_id` rejects that row
+(`asyncpg.exceptions.ForeignKeyViolationError`, caught and logged per-row —
+see `_load_publications`'s `orphaned_study_id` counter). See the `COMMENT
+ON TABLE qiita_study_publications` in `sql/schema.sql` for the exact
+proportion.
+
+**Re-running if new CSVs arrive later:** the script is idempotent
+(`ON CONFLICT ... DO UPDATE`) and safe to re-run against updated CSVs at the
+same paths, or via `--metadata-csv`/`--publications-csv` flags pointing
+elsewhere:
+
+```bash
+kubectl port-forward -n knightlab-ml svc/knightgpt-postgres 5432:5432 &
+PORT_FORWARD_PID=$!
+sleep 2
+PG_PASSWORD=$(kubectl get secret knightgpt-postgres-credentials -n knightlab-ml -o jsonpath='{.data.POSTGRES_PASSWORD}' | base64 -d)
+export POSTGRES_DSN="postgresql://postgres:${PG_PASSWORD}@localhost:5432/knightgpt"
+
+python scripts/qiita_stage2_load.py --log-level INFO
+
+kill $PORT_FORWARD_PID
+```
 
 ## Known gap: NRP corpus is not a strict superset of the old Cosmos corpus
 
