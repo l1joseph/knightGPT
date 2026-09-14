@@ -87,3 +87,4 @@ secrets/
 
 # SLURM output
 slurm-*.out
+.worktrees/
